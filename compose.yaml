@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: banking-postgres
+    environment:
+      POSTGRES_DB: bank
+      POSTGRES_USER: bank
+      POSTGRES_PASSWORD: bank
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - bank_data:/var/lib/postgresql/data
+
+volumes:
+  bank_data:
