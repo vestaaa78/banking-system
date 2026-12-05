@@ -4,10 +4,10 @@ package banking.concurrency;
 import banking.application.BlockedAccountRegistry;
 import banking.application.TransactionJournal;
 import banking.application.TransferService;
+import banking.domain.AccountNumber;
 import banking.domain.BankAccount;
 import banking.domain.CommissionPolicy;
 import banking.domain.DebitAccount;
-import banking.domain.AccountNumber;
 import banking.ports.NotificationService;
 
 import java.util.ArrayList;
@@ -16,13 +16,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -38,9 +40,14 @@ public class BankSimulation {
     private static final double INITIAL_TOTAL_BALANCE = 500_000.0;
 
     public static void main(String[] args) {
-        String mode = args.length > 0 ? args[0].toLowerCase() : "fixed";
 
-        if (!List.of("single", "fixed", "cached", "overload").contains(mode)) {
+        String mode = args.length > 0
+                ? args[0].toLowerCase()
+                : "fixed";
+
+        if (!List.of("single", "fixed", "cached", "overload")
+                .contains(mode)) {
+
             throw new IllegalArgumentException(
                     "Неизвестный режим: " + mode
                             + ". Используй single, fixed, cached или overload."
@@ -48,14 +55,17 @@ public class BankSimulation {
         }
 
         System.out.println("======================================");
-        System.out.println("        BANKING SYSTEM SIMULATION");
+        System.out.println("       BANKING SYSTEM SIMULATION");
         System.out.println("Режим: " + mode);
         System.out.println("Количество заявок: " + REQUEST_COUNT);
         System.out.println("======================================");
 
-        List<TransferRequest> requests = createRequests(REQUEST_COUNT);
+        List<TransferRequest> requests =
+                createRequests(REQUEST_COUNT);
 
         runExperiment(mode, requests);
+
+        System.out.println("\nБанковская симуляция завершена.");
     }
 
     private static void runExperiment(
@@ -63,7 +73,9 @@ public class BankSimulation {
             List<TransferRequest> requests
     ) {
         List<BankAccount> accounts = createAccounts();
-        Map<String, BankAccount> accountMap = createAccountMap(accounts);
+
+        Map<String, BankAccount> accountMap =
+                createAccountMap(accounts);
 
         CommissionPolicy commissionPolicy = amount -> 0.0;
 
@@ -73,7 +85,8 @@ public class BankSimulation {
         BlockedAccountRegistry blockedAccounts =
                 new BlockedAccountRegistry();
 
-        TransactionJournal journal = new TransactionJournal();
+        TransactionJournal journal =
+                new TransactionJournal();
 
         TransferService transferService = new TransferService(
                 commissionPolicy,
@@ -84,30 +97,60 @@ public class BankSimulation {
 
         ExecutorService executor = createExecutor(mode);
 
-        long processingDelay = mode.equals("overload")
-                ? OVERLOAD_DELAY_MS
-                : NORMAL_DELAY_MS;
+        ScheduledExecutorService scheduler =
+                Executors.newSingleThreadScheduledExecutor();
 
-        TransferDispatcher dispatcher = new TransferDispatcher(
-                executor,
-                transferService,
-                accountMap,
-                processingDelay
-        );
+        ExecutorService reportExecutor =
+                Executors.newFixedThreadPool(2);
 
-        List<PendingTransfer> pendingTransfers = new ArrayList<>();
+        ScheduledFuture<?> monitorTask = null;
+
+        TransferDispatcher dispatcher = null;
+
+        List<PendingTransfer> pendingTransfers =
+                new ArrayList<>();
+
+        List<TransferResult> results =
+                new ArrayList<>();
+
+        int successCount = 0;
+        int businessRejectedCount = 0;
+        int technicalErrorCount = 0;
+        int timeoutCount = 0;
 
         long startTime = System.nanoTime();
 
         try {
-            System.out.println("\nНачальный баланс: "
-                    + calculateTotalBalance(accounts));
 
-            System.out.println("Начинаем отправку заявок...\n");
+            dispatcher = new TransferDispatcher(
+                    executor,
+                    transferService,
+                    accountMap,
+                    mode.equals("overload")
+                            ? OVERLOAD_DELAY_MS
+                            : NORMAL_DELAY_MS
+            );
+
+            System.out.printf(
+                    "Начальный общий баланс: %.2f%n",
+                    calculateTotalBalance(accounts)
+            );
+
+            // Создаём final-копию dispatcher для использования внутри lambda
+            TransferDispatcher activeDispatcher = dispatcher;
+
+            monitorTask = scheduler.scheduleWithFixedDelay(
+                    () -> printMonitor(activeDispatcher, accounts),
+                    0,
+                    1,
+                    TimeUnit.SECONDS
+            );
+
+            System.out.println("\nНачинаем отправку заявок...");
 
             for (TransferRequest request : requests) {
-                Future<TransferResult> future =
-                        dispatcher.dispatch(request);
+
+                Future<TransferResult> future = dispatcher.dispatch(request);
 
                 if (future != null) {
                     pendingTransfers.add(
@@ -125,33 +168,34 @@ public class BankSimulation {
 
             if (!terminated) {
                 System.err.println(
-                        "Время ожидания завершения исполнителя истекло."
+                        "Время ожидания обработки заявок истекло."
                 );
 
-                List<Runnable> notStarted = executor.shutdownNow();
-
-                System.err.println(
-                        "Задач не было запущено: " + notStarted.size()
-                );
+                executor.shutdownNow();
 
                 throw new IllegalStateException(
-                        "Не все задачи завершились штатно."
+                        "Исполнитель не завершил обработку заявок."
                 );
             }
 
             long endTime = System.nanoTime();
 
-            int successCount = 0;
-            int businessRejectedCount = 0;
-            int technicalErrorCount = 0;
-            int timeoutCount = 0;
+            monitorTask.cancel(false);
+            scheduler.shutdown();
+
+            if (!scheduler.awaitTermination(5, TimeUnit.SECONDS)) {
+                scheduler.shutdownNow();
+            }
 
             System.out.println("\n========== РЕЗУЛЬТАТЫ ЗАЯВОК ==========");
 
             for (PendingTransfer pending : pendingTransfers) {
+
                 try {
                     TransferResult result =
                             pending.future().get(5, TimeUnit.SECONDS);
+
+                    results.add(result);
 
                     System.out.println(
                             "Заявка " + result.requestId()
@@ -161,18 +205,31 @@ public class BankSimulation {
 
                     switch (result.status()) {
                         case SUCCESS -> successCount++;
-                        case REJECTED -> businessRejectedCount++;
-                        case ERROR -> technicalErrorCount++;
+
+                        case REJECTED ->
+                                businessRejectedCount++;
+
+                        case ERROR ->
+                                technicalErrorCount++;
                     }
 
                 } catch (ExecutionException exception) {
-                    technicalErrorCount++;
 
                     Throwable cause = exception.getCause();
 
                     String message = cause == null
                             ? exception.getMessage()
                             : cause.getMessage();
+
+                    TransferResult errorResult =
+                            new TransferResult(
+                                    pending.requestId(),
+                                    TransferStatus.ERROR,
+                                    "Техническая ошибка: " + message
+                            );
+
+                    results.add(errorResult);
+                    technicalErrorCount++;
 
                     System.err.println(
                             "Заявка " + pending.requestId()
@@ -182,13 +239,23 @@ public class BankSimulation {
                 } catch (TimeoutException exception) {
                     timeoutCount++;
 
+                    TransferResult errorResult =
+                            new TransferResult(
+                                    pending.requestId(),
+                                    TransferStatus.ERROR,
+                                    "Таймаут получения результата"
+                            );
+
+                    results.add(errorResult);
+                    technicalErrorCount++;
+
                     System.err.println(
                             "Заявка " + pending.requestId()
-                                    + " | TIMEOUT | "
-                                    + "Результат не получен за 5 секунд"
+                                    + " | ERROR | Таймаут"
                     );
 
                 } catch (InterruptedException exception) {
+
                     Thread.currentThread().interrupt();
 
                     throw new RuntimeException(
@@ -198,12 +265,37 @@ public class BankSimulation {
                 }
             }
 
-            double finalTotal = calculateTotalBalance(accounts);
+            if (results.size() != pendingTransfers.size()) {
+                throw new IllegalStateException(
+                        "Количество итогов не совпадает "
+                                + "с количеством принятых заявок."
+                );
+            }
 
-            System.out.println("\n========== ИТОГОВАЯ СТАТИСТИКА ==========");
+            long uniqueResultIds = results.stream()
+                    .map(TransferResult::requestId)
+                    .distinct()
+                    .count();
+
+            if (uniqueResultIds != results.size()) {
+                throw new IllegalStateException(
+                        "Обнаружены повторяющиеся ID результатов."
+                );
+            }
+
+            double finalTotal = calculateConsistentTotal(accounts);
+
+            boolean invariantCorrect =
+                    Math.abs(
+                            INITIAL_TOTAL_BALANCE - finalTotal
+                    ) < 0.001;
 
             System.out.println(
-                    "Всего поступило заявок: "
+                    "\n========== СТАТИСТИКА ЗАЯВОК =========="
+            );
+
+            System.out.println(
+                    "Получено заявок: "
                             + dispatcher.getReceivedRequests()
             );
 
@@ -212,7 +304,9 @@ public class BankSimulation {
                             + dispatcher.getSubmittedRequests()
             );
 
-            System.out.println("Успешные переводы: " + successCount);
+            System.out.println(
+                    "Успешные переводы: " + successCount
+            );
 
             System.out.println(
                     "Бизнес-отказы: " + businessRejectedCount
@@ -223,7 +317,7 @@ public class BankSimulation {
             );
 
             System.out.println(
-                    "Таймауты получения результата: " + timeoutCount
+                    "Таймауты: " + timeoutCount
             );
 
             System.out.println(
@@ -247,7 +341,7 @@ public class BankSimulation {
             );
 
             System.out.println(
-                    "Имена рабочих потоков: "
+                    "Рабочие потоки: "
                             + dispatcher.getWorkerThreadNames()
             );
 
@@ -256,26 +350,11 @@ public class BankSimulation {
                     (endTime - startTime) / 1_000_000_000.0
             );
 
-            double elapsedSeconds =
-                    (endTime - startTime) / 1_000_000_000.0;
+            System.out.println(
+                    "\n========== СОСТОЯНИЕ СЧЕТОВ =========="
+            );
 
-            if (elapsedSeconds > 0) {
-                System.out.printf(
-                        "Производительность: %.2f заявок/сек.%n",
-                        dispatcher.getSubmittedRequests() / elapsedSeconds
-                );
-            }
-
-            System.out.println("\n========== БАЛАНСЫ СЧЕТОВ ==========");
-
-            for (BankAccount account : accounts) {
-                System.out.printf(
-                        "%s | %s | %.2f%n",
-                        account.getNumber().value(),
-                        account.getOwner(),
-                        account.getBalance()
-                );
-            }
+            printAccounts(accounts);
 
             System.out.printf(
                     "Начальный общий баланс: %.2f%n",
@@ -287,43 +366,71 @@ public class BankSimulation {
                     finalTotal
             );
 
-            boolean invariantCorrect =
-                    Math.abs(INITIAL_TOTAL_BALANCE - finalTotal) < 0.001;
-
             System.out.println(
                     "Банковский инвариант: "
                             + (invariantCorrect ? "OK" : "НАРУШЕН")
             );
 
             System.out.println(
-                    "Исполнитель завершён: " + executor.isTerminated()
+                    "\n========== АСИНХРОННЫЙ ОТЧЁТ =========="
             );
 
-            System.out.println("======================================");
+            AsyncReportService reportService =
+                    new AsyncReportService(reportExecutor);
+
+            CompletableFuture<CombinedReport> reportFuture =
+                    reportService.createReport(
+                            dispatcher,
+                            accounts,
+                            INITIAL_TOTAL_BALANCE,
+                            successCount,
+                            businessRejectedCount,
+                            technicalErrorCount
+                    );
+
+            CombinedReport report = reportFuture.join();
+
+            report.print();
+
+            reportExecutor.shutdown();
+
+            if (!reportExecutor.awaitTermination(
+                    5,
+                    TimeUnit.SECONDS
+            )) {
+                reportExecutor.shutdownNow();
+            }
+
+            System.out.println(
+                    "\n========== VIRTUAL THREADS =========="
+            );
+
+            VirtualThreadsExperiment.run();
+
+            System.out.println(
+                    "\nВсе этапы банковской симуляции выполнены."
+            );
 
         } catch (InterruptedException exception) {
-            executor.shutdownNow();
+
             Thread.currentThread().interrupt();
 
             throw new RuntimeException(
-                    "Симуляция была прервана",
+                    "Главный поток был прерван.",
                     exception
             );
 
         } finally {
-            if (!executor.isTerminated()) {
-                executor.shutdownNow();
 
-                try {
-                    if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
-                        System.err.println(
-                                "Не удалось подтвердить остановку исполнителя."
-                        );
-                    }
-                } catch (InterruptedException exception) {
-                    Thread.currentThread().interrupt();
-                }
+            if (monitorTask != null) {
+                monitorTask.cancel(false);
             }
+
+            shutdownExecutor(executor, "Обработка заявок");
+
+            shutdownExecutor(scheduler, "Монитор");
+
+            shutdownExecutor(reportExecutor, "Итоговый отчёт");
         }
     }
 
@@ -392,12 +499,16 @@ public class BankSimulation {
         };
 
         for (int i = 1; i <= count; i++) {
-            String from = accountNumbers[random.nextInt(accountNumbers.length)];
+
+            String from =
+                    accountNumbers[random.nextInt(accountNumbers.length)];
 
             String to;
 
             do {
-                to = accountNumbers[random.nextInt(accountNumbers.length)];
+                to = accountNumbers[
+                        random.nextInt(accountNumbers.length)
+                        ];
             } while (from.equals(to));
 
             double amount;
@@ -431,7 +542,9 @@ public class BankSimulation {
     }
 
     private static ExecutorService createExecutor(String mode) {
+
         return switch (mode) {
+
             case "single" ->
                     Executors.newSingleThreadExecutor();
 
@@ -452,6 +565,7 @@ public class BankSimulation {
     }
 
     private static ThreadPoolExecutor createOverloadedExecutor() {
+
         return new ThreadPoolExecutor(
                 2,
                 2,
@@ -462,9 +576,98 @@ public class BankSimulation {
         );
     }
 
+    private static void printMonitor(
+            TransferDispatcher dispatcher,
+            List<BankAccount> accounts
+    ) {
+
+        try {
+
+            int received = dispatcher.getReceivedRequests();
+            int completed = dispatcher.getCompletedRequests();
+            int pending = dispatcher.getPendingRequests();
+
+            double currentTotal =
+                    calculateConsistentTotal(accounts);
+
+            boolean invariantCorrect =
+                    Math.abs(
+                            INITIAL_TOTAL_BALANCE - currentTotal
+                    ) < 0.001;
+
+            System.out.println("\n[MONITOR]");
+
+            System.out.println("Получено: " + received);
+            System.out.println("Завершено: " + completed);
+            System.out.println("Ожидает: " + pending);
+
+            System.out.printf(
+                    "Общий баланс: %.2f%n",
+                    currentTotal
+            );
+
+            System.out.println(
+                    "Инвариант: "
+                            + (invariantCorrect ? "OK" : "ERROR")
+            );
+
+        } catch (RuntimeException exception) {
+
+            System.err.println(
+                    "Ошибка монитора: " + exception.getMessage()
+            );
+
+            throw exception;
+        }
+    }
+
+    // Согласованное чтение общего баланса.
+    private static double calculateConsistentTotal(
+            List<BankAccount> accounts
+    ) {
+
+        List<BankAccount> ordered =
+                new ArrayList<>(accounts);
+
+        ordered.sort(Comparator.comparing(
+                account -> account.getNumber().value()
+        ));
+
+        return calculateWithLocks(ordered, 0);
+    }
+
+    // Блокировка всех счетов в едином порядке.
+    private static double calculateWithLocks(
+            List<BankAccount> accounts,
+            int index
+    ) {
+
+        if (index == accounts.size()) {
+
+            double total = 0;
+
+            for (BankAccount account : accounts) {
+                total += account.getBalance();
+            }
+
+            return total;
+        }
+
+        BankAccount account = accounts.get(index);
+
+        synchronized (account) {
+            return calculateWithLocks(
+                    accounts,
+                    index + 1
+            );
+        }
+    }
+
+    // Обычный подсчёт баланса после завершения всех задач.
     private static double calculateTotalBalance(
             List<BankAccount> accounts
     ) {
+
         double total = 0;
 
         for (BankAccount account : accounts) {
@@ -472,5 +675,82 @@ public class BankSimulation {
         }
 
         return total;
+    }
+
+    // Вывод счетов.
+    private static void printAccounts(
+            List<BankAccount> accounts
+    ) {
+
+        for (BankAccount account : accounts) {
+
+            System.out.printf(
+                    "%s | %s | %.2f%n",
+                    account.getNumber().value(),
+                    account.getOwner(),
+                    account.getBalance()
+            );
+        }
+    }
+
+    // Корректное завершение ExecutorService.
+    private static void shutdownExecutor(
+            ExecutorService executor,
+            String executorName
+    ) {
+
+        if (executor == null || executor.isTerminated()) {
+            return;
+        }
+
+        executor.shutdown();
+
+        try {
+
+            if (!executor.awaitTermination(
+                    30,
+                    TimeUnit.SECONDS
+            )) {
+
+                System.err.println(
+                        executorName
+                                + ": превышено время ожидания."
+                );
+
+                List<Runnable> notStarted =
+                        executor.shutdownNow();
+
+                System.err.println(
+                        executorName
+                                + ": незапущенных задач: "
+                                + notStarted.size()
+                );
+
+                if (!executor.awaitTermination(
+                        30,
+                        TimeUnit.SECONDS
+                )) {
+
+                    System.err.println(
+                            executorName
+                                    + ": не удалось подтвердить остановку."
+                    );
+                }
+            }
+
+        } catch (InterruptedException exception) {
+
+            List<Runnable> notStarted =
+                    executor.shutdownNow();
+
+            System.err.println(
+                    executorName
+                            + ": ожидание прервано. "
+                            + "Незапущенных задач: "
+                            + notStarted.size()
+            );
+
+            Thread.currentThread().interrupt();
+        }
     }
 }
