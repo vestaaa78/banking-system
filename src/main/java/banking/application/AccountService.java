@@ -8,7 +8,7 @@ import java.util.Optional;
 
 public class AccountService {
 
-    private final AccountRepository accounts;  // ← ЗАВИСИМОСТЬ ОТ АБСТРАКЦИИ
+    private final AccountRepository accounts;
 
     public AccountService(AccountRepository accounts) {
         if (accounts == null) {
