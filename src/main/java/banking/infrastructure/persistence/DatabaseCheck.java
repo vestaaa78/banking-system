@@ -1,3 +1,4 @@
+
 package banking.infrastructure.persistence;
 
 import java.sql.Connection;
@@ -10,39 +11,36 @@ public class DatabaseCheck {
     public static void main(String[] args) {
 
         try {
-            DatabaseConnection databaseConnection =
+            DatabaseConnection database =
                     new DatabaseConnection();
 
             try (
                     Connection connection =
-                            databaseConnection.getConnection();
+                            database.getConnection();
 
                     Statement statement =
                             connection.createStatement();
 
-                    ResultSet resultSet =
+                    ResultSet result =
                             statement.executeQuery("SELECT 1")
             ) {
-
-                if (resultSet.next()) {
-                    int result = resultSet.getInt(1);
-
+                if (result.next()) {
                     System.out.println(
                             "Подключение к PostgreSQL успешно!"
                     );
 
                     System.out.println(
-                            "Результат SELECT 1: " + result
+                            "Результат SELECT 1: " +
+                                    result.getInt(1)
                     );
                 }
             }
 
         } catch (SQLException e) {
             System.err.println(
-                    "Ошибка подключения к PostgreSQL!"
+                    "Не удалось подключиться к PostgreSQL: " +
+                            e.getMessage()
             );
-
-            e.printStackTrace();
 
         } catch (IllegalStateException e) {
             System.err.println(
