@@ -2,7 +2,12 @@ package banking.application;
 
 import banking.domain.*;
 import banking.ports.NotificationService;
+import org.springframework.stereotype.Service;
 
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
+
+@Service
 public class TransferService {
 
     private static final double TRANSFER_LIMIT = 50_000;
@@ -12,7 +17,7 @@ public class TransferService {
     private final BlockedAccountRegistry blockedAccounts;
     private final TransactionJournal journal;
 
-    private long transactionCounter = 0;
+    private final AtomicLong transactionCounter = new AtomicLong();
 
     public TransferService(
             CommissionPolicy commissionPolicy,
@@ -20,50 +25,22 @@ public class TransferService {
             BlockedAccountRegistry blockedAccounts,
             TransactionJournal journal
     ) {
-        this.commissionPolicy = commissionPolicy;
-        this.notificationService = notificationService;
-        this.blockedAccounts = blockedAccounts;
-        this.journal = journal;
+        this.commissionPolicy = Objects.requireNonNull(commissionPolicy);
+        this.notificationService = Objects.requireNonNull(notificationService);
+        this.blockedAccounts = Objects.requireNonNull(blockedAccounts);
+        this.journal = Objects.requireNonNull(journal);
     }
 
-    private void executeTransfer(
+    public void transfer(
             BankAccount from,
             BankAccount to,
-            double totalDebit,
             double amount
     ) {
-        from.withdraw(totalDebit);
-        to.deposit(amount);
-
-        synchronized (journal) {
-            transactionCounter++;
-
-            journal.add(new Transaction(
-                    transactionCounter,
-                    TransactionType.TRANSFER,
-                    from.getNumber(),
-                    to.getNumber(),
-                    amount,
-                    TransactionStatus.SUCCESS
-            ));
+        if (from == null || to == null) {
+            throw new IllegalArgumentException("Accounts cannot be null");
         }
-    }
 
-
-    public void transfer(BankAccount from, BankAccount to, double amount) {
-        synchronized (journal) {
-            transactionCounter++;
-
-            journal.add(new Transaction(
-                    transactionCounter,
-                    TransactionType.TRANSFER,
-                    from.getNumber(),
-                    to.getNumber(),
-                    amount,
-                    TransactionStatus.SUCCESS
-            ));
-        }
-        if (amount <= 0) {
+        if (amount <= 0 || !Double.isFinite(amount)) {
             throw new InvalidAmountException("Amount must be positive");
         }
 
@@ -92,24 +69,30 @@ public class TransferService {
         if (from.getNumber().value().compareTo(
                 to.getNumber().value()
         ) < 0) {
-
             firstLock = from;
             secondLock = to;
-
         } else {
-
             firstLock = to;
             secondLock = from;
         }
+
         synchronized (firstLock) {
             synchronized (secondLock) {
+                from.withdraw(totalDebit);
+                to.deposit(amount);
 
-                executeTransfer(
-                        from,
-                        to,
-                        totalDebit,
-                        amount
-                );
+                long transactionId = transactionCounter.incrementAndGet();
+
+                synchronized (journal) {
+                    journal.add(new Transaction(
+                            transactionId,
+                            TransactionType.TRANSFER,
+                            from.getNumber(),
+                            to.getNumber(),
+                            amount,
+                            TransactionStatus.SUCCESS
+                    ));
+                }
             }
         }
 
