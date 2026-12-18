@@ -1,4 +1,3 @@
-
 package banking.infrastructure.persistence;
 
 import org.postgresql.ds.PGSimpleDataSource;
