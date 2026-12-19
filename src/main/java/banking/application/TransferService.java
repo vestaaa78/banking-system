@@ -2,6 +2,7 @@ package banking.application;
 
 import banking.domain.*;
 import banking.ports.NotificationService;
+import jakarta.transaction.Transactional;
 import org.springframework.stereotype.Service;
 
 import java.util.Objects;
@@ -30,7 +31,7 @@ public class TransferService {
         this.blockedAccounts = Objects.requireNonNull(blockedAccounts);
         this.journal = Objects.requireNonNull(journal);
     }
-
+    @Transactional
     public void transfer(
             BankAccount from,
             BankAccount to,
